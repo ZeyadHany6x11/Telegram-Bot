@@ -533,148 +533,140 @@ def process_message(
 
 
 # ==========================================
-# 10. TELEGRAM BOT LOOP
+# 10. TELEGRAM WEBHOOK (RENDER WEB SERVICE)
 # ==========================================
 
-def run_bot():
+from flask import Flask, request, jsonify
 
-    offset = None
+app = Flask(__name__)
 
-    # Remove an existing webhook before polling.
-    requests.post(
-        f"{BASE_URL}/deleteWebhook",
-        timeout=15
-    ).raise_for_status()
+# Render provides this automatically for deployed web services.
+RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+WEBHOOK_PATH = "/telegram/webhook"
+WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
 
-    print("=" * 50)
-    print("          TELEGRAM AI AGENT")
-    print("=" * 50)
-    print("Status: RUNNING")
-    print("Default language: Egyptian Arabic")
-    print("English: Automatically detected")
-    print("Dynamic reactions: ENABLED")
-    print("=" * 50)
+# Keep webhook processing off the HTTP request thread so Telegram gets
+# a quick 200 response while the AI agent is working.
+_seen_updates = set()
+_seen_updates_lock = threading.Lock()
+_chat_locks = {}
+_chat_locks_guard = threading.Lock()
 
-    while True:
+
+def get_chat_lock(chat_id):
+    with _chat_locks_guard:
+        if chat_id not in _chat_locks:
+            _chat_locks[chat_id] = threading.Lock()
+        return _chat_locks[chat_id]
+
+
+def process_telegram_update(update):
+    message = update.get("message") or update.get("edited_message")
+    if not message or not message.get("text"):
+        return
+
+    chat_id = message["chat"]["id"]
+    message_id = message["message_id"]
+    user_text = message["text"].strip()
+
+    with get_chat_lock(chat_id):
+        print(f"User ({chat_id}): {user_text}")
+
+        if user_text == "/start":
+            conversations[chat_id] = []
+            send_message(
+                chat_id,
+                "أهلاً بيك!\n\n"
+                "أنا المساعد الذكي بتاعك.\n"
+                "تقدر تسألني عن أي حاجة، وهساعدك بكل اللي أقدر عليه.\n\n"
+                "اكتب /reset لو حبيت تبدأ محادثة جديدة."
+            )
+            return
+
+        if user_text == "/reset":
+            conversations[chat_id] = []
+            send_message(chat_id, "تمام! مسحت سجل المحادثة، نبدأ من جديد.")
+            return
 
         try:
-
-            response = requests.get(
-                f"{BASE_URL}/getUpdates",
-                params={
-                    "offset": offset,
-                    "timeout": 30
-                },
-                timeout=35
-            )
-
-            response.raise_for_status()
-
-            updates = response.json()["result"]
-
-            for update in updates:
-
-                offset = update["update_id"] + 1
-
-                message = update.get("message", {})
-
-                if not message or "text" not in message:
-                    continue
-
-                chat_id = message["chat"]["id"]
-                message_id = message["message_id"]
-                user_text = message["text"].strip()
-
-                print(f"\nUser: {user_text}")
-
-                # ==================================
-                # /start COMMAND
-                # ==================================
-
-                if user_text == "/start":
-
-                    conversations[chat_id] = []
-
-                    send_message(
-                        chat_id,
-                        "أهلاً بيك! 👋\n\n"
-                        "أنا المساعد الذكي بتاعك.\n"
-                        "تقدر تسألني عن أي حاجة، وهساعدك بكل اللي أقدر عليه.\n\n"
-                        "اكتب /reset لو حبيت تبدأ محادثة جديدة."
-                    )
-
-                    continue
-
-                # ==================================
-                # /reset COMMAND
-                # ==================================
-
-                if user_text == "/reset":
-
-                    conversations[chat_id] = []
-
-                    send_message(
-                        chat_id,
-                        "تمام! 🧹\n"
-                        "مسحت سجل المحادثة، نبدأ من جديد."
-                    )
-
-                    continue
-
-                # ==================================
-                # PROCESS MESSAGE
-                # ==================================
-
-                try:
-
-                    answer = process_message(
-                        chat_id,
-                        message_id,
-                        user_text
-                    )
-
-                    send_message(chat_id, answer)
-
-                    print(f"Agent: {answer}")
-
-                except Exception as e:
-
-                    print(
-                        "Message processing error:",
-                        type(e).__name__,
-                        str(e)
-                    )
-
-                    send_message(
-                        chat_id,
-                        "حصلت مشكلة وأنا بعالج رسالتك. "
-                        "جرب تاني بعد شوية."
-                    )
-
-        except requests.exceptions.RequestException as e:
-
-            print("Telegram connection error:", e)
-            time.sleep(3)
-
+            answer = process_message(chat_id, message_id, user_text)
+            send_message(chat_id, answer)
+            print(f"Agent ({chat_id}): {answer}")
         except Exception as e:
+            print("Message processing error:", type(e).__name__, str(e))
+            try:
+                send_message(
+                    chat_id,
+                    "حصلت مشكلة وأنا بعالج رسالتك. جرب تاني بعد شوية."
+                )
+            except Exception as send_error:
+                print("Could not send error message:", send_error)
 
-            print(
-                "Agent error:",
-                type(e).__name__,
-                str(e)
-            )
 
-            time.sleep(2)
+@app.get("/")
+def health_check():
+    return jsonify({"status": "ok", "service": "Telegram AI Agent"}), 200
 
 
-# ==========================================
-# 11. START BOT
-# ==========================================
+@app.post(WEBHOOK_PATH)
+def telegram_webhook():
+    if WEBHOOK_SECRET:
+        supplied_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if supplied_secret != WEBHOOK_SECRET:
+            return jsonify({"error": "unauthorized"}), 401
 
-if __name__ == "__main__":
+    update = request.get_json(silent=True) or {}
+    update_id = update.get("update_id")
+    if update_id is None:
+        return jsonify({"ok": True, "ignored": True}), 200
+
+    # Telegram may retry webhook deliveries. Ignore updates already accepted.
+    with _seen_updates_lock:
+        if update_id in _seen_updates:
+            return jsonify({"ok": True, "duplicate": True}), 200
+        _seen_updates.add(update_id)
+        if len(_seen_updates) > 5000:
+            _seen_updates.clear()
+            _seen_updates.add(update_id)
+
+    threading.Thread(
+        target=process_telegram_update,
+        args=(update,),
+        daemon=True
+    ).start()
+
+    return jsonify({"ok": True}), 200
+
+
+def register_webhook():
+    if not RENDER_URL:
+        print("RENDER_EXTERNAL_URL is missing; webhook was not registered.")
+        return
+
+    payload = {"url": f"{RENDER_URL}{WEBHOOK_PATH}"}
+    if WEBHOOK_SECRET:
+        payload["secret_token"] = WEBHOOK_SECRET
 
     try:
-        run_bot()
+        response = requests.post(
+            f"{BASE_URL}/setWebhook",
+            json=payload,
+            timeout=30
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not result.get("ok"):
+            raise RuntimeError(result)
+        print("Telegram webhook registered:", payload["url"])
+    except Exception as e:
+        print("Webhook registration failed:", type(e).__name__, str(e))
+        raise
 
-    except KeyboardInterrupt:
-        print("\nTelegram AI Agent stopped!")
+
+# Gunicorn imports this module when the Render service starts.
+register_webhook()
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port)
